@@ -39,9 +39,11 @@ public class CameraHeightAdjuster : MonoBehaviour
 
     private readonly RaycastHit[] hitBuffer = new RaycastHit[8];
 
-    // How far from the centre line the camera may sit, carried between frames so a probe
-    // flickering along an edge eases back out instead of snapping.
-    private float allowedDistance = float.PositiveInfinity;
+    // How far a wall currently holds the body back, carried between frames so a probe flickering
+    // along an edge eases back out instead of snapping. Kept as the push-back, not as the distance
+    // the head may reach: that distance changes with every step, and easing it read each change
+    // as a wall clearing and shook the whole body while walking in the open.
+    private float heldBack;
 
     // ArmatureParent's own local x/z. The body shift is applied on top of it every frame, from
     // scratch, so it can never accumulate.
@@ -71,6 +73,7 @@ public class CameraHeightAdjuster : MonoBehaviour
         // wall looked into the chest; shifted together, the head, camera and chest keep their
         // usual layout. Only the armature moves: the player's position and collider stay put.
         bool hasAnchor = TryClipAnchor(targetWorldPos, out Vector3 anchor);
+        float allowedDistance = float.PositiveInfinity;
         if (hasAnchor)
         {
             Vector3 toTarget = targetWorldPos - anchor;
@@ -79,11 +82,14 @@ public class CameraHeightAdjuster : MonoBehaviour
             {
                 Vector3 direction = toTarget / desiredDistance;
                 float clear = ProbeClearDistance(anchor, direction, desiredDistance);
-                allowedDistance = clear < allowedDistance
-                    ? clear
-                    : Mathf.MoveTowards(allowedDistance, clear, clipReturnSpeed * Time.deltaTime);
+                float needed = Mathf.Max(0f, desiredDistance - clear);
+                heldBack = needed > heldBack
+                    ? needed
+                    : Mathf.MoveTowards(heldBack, needed, clipReturnSpeed * Time.deltaTime);
+                float pushBack = Mathf.Min(heldBack, desiredDistance);
+                allowedDistance = desiredDistance - pushBack;
 
-                Vector3 shift = direction * (Mathf.Min(allowedDistance, desiredDistance) - desiredDistance);
+                Vector3 shift = direction * -pushBack;
                 shift.y = 0f;
                 SetBodyShift(shift);
                 targetWorldPos += shift;
@@ -108,8 +114,14 @@ public class CameraHeightAdjuster : MonoBehaviour
         {
             Vector3 fromAnchor = easedWorldPos - anchor;
             float easedDistance = fromAnchor.magnitude;
+            // Trailing further out than the probe above reached: probe that far too, so only a
+            // real wall holds the camera back.
             if (easedDistance > allowedDistance && easedDistance > 0.0001f)
-                easedWorldPos = anchor + fromAnchor * (allowedDistance / easedDistance);
+            {
+                float clear = ProbeClearDistance(anchor, fromAnchor / easedDistance, easedDistance);
+                if (clear < easedDistance)
+                    easedWorldPos = anchor + fromAnchor * (clear / easedDistance);
+            }
         }
 
         playerCamera.transform.localPosition =
@@ -151,10 +163,13 @@ public class CameraHeightAdjuster : MonoBehaviour
         // Inset by the probe's radius only: the centre line is inside the capsule right up to its
         // top, and the capsule's top sits just above the head. Insetting by the capsule radius put
         // the anchor ~0.3 m under the camera, so a blocked camera slid down toward the chest.
-        Bounds bounds = bodyCollider.bounds;
-        float inset = Mathf.Min(clipRadius + clipSkin, bounds.extents.y);
-        anchor = bounds.center;
-        anchor.y = Mathf.Clamp(target.y, bounds.min.y + inset, bounds.max.y - inset);
+        // From the transform, not Collider.bounds: those only move on physics steps, while the
+        // head is where the interpolated body is drawn this frame.
+        Transform body = bodyCollider.transform;
+        float halfHeight = bodyCollider.height * 0.5f * Mathf.Abs(body.lossyScale.y);
+        float inset = Mathf.Min(clipRadius + clipSkin, halfHeight);
+        anchor = body.TransformPoint(bodyCollider.center);
+        anchor.y = Mathf.Clamp(target.y, anchor.y - halfHeight + inset, anchor.y + halfHeight - inset);
         return true;
     }
 
