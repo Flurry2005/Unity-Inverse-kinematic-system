@@ -13,6 +13,13 @@ public class CameraHeightAdjuster : MonoBehaviour
     [SerializeField] private float adjustSpeed;
     [SerializeField] private Vector3 positionOffset;
 
+    [Tooltip(
+        "How far the camera may trail sideways behind the head, in the player's own units. The body "
+            + "swings round under the head when the player strafes; a camera trailing further than "
+            + "this was run over by its own shoulder and saw into the body. Height still eases freely."
+    )]
+    [SerializeField] private float maxSideLag = 0.06f;
+
     [Header("Wall Clipping")]
     [Tooltip(
         "The body's own collider. When the head reaches into a wall, the visible body (Armature "
@@ -45,6 +52,9 @@ public class CameraHeightAdjuster : MonoBehaviour
     // as a wall clearing and shook the whole body while walking in the open.
     private float heldBack;
 
+    // How far Follow moved the camera on from where AdjustHeight had put it, in its parent's space.
+    private Vector3 followed;
+
     // ArmatureParent's own local x/z. The body shift is applied on top of it every frame, from
     // scratch, so it can never accumulate.
     private Vector2 armatureRestLocalXZ;
@@ -58,6 +68,10 @@ public class CameraHeightAdjuster : MonoBehaviour
     }
     public void AdjustHeight()
     {
+        // The easing below carries on from its own last place, not from where the head went after.
+        playerCamera.transform.localPosition -= followed;
+        followed = Vector3.zero;
+
         // Undo last frame's body shift first, so the head below is where the animation puts it.
         // Measuring from the shifted head would make the shift feed back into itself.
         SetBodyShift(Vector3.zero);
@@ -106,6 +120,16 @@ public class CameraHeightAdjuster : MonoBehaviour
             Time.deltaTime * adjustSpeed
         );
 
+        // Step 4b: sideways it may only trail a little. The spot in front of the face is clear of
+        // the body in every pose, but the way there is not: strafing left and right quickly swings
+        // the body a half turn, and a camera half a metre behind ended up inside the chest.
+        Vector2 trail = Vector2.ClampMagnitude(
+            new Vector2(easedLocalPos.x - targetLocalPos.x, easedLocalPos.z - targetLocalPos.z),
+            maxSideLag
+        );
+        easedLocalPos.x = targetLocalPos.x + trail.x;
+        easedLocalPos.z = targetLocalPos.z + trail.y;
+
         // Step 5: the lerp leaves the camera trailing its target, so the wall limit is also
         // applied to where it actually renders from. Only the position is held back, never the
         // rotation, so looking down against a wall still works.
@@ -126,6 +150,36 @@ public class CameraHeightAdjuster : MonoBehaviour
 
         playerCamera.transform.localPosition =
             playerCamera.transform.parent.InverseTransformPoint(easedWorldPos);
+    }
+
+    /// <summary>The eyes, from the head bone and in its own axes.</summary>
+    public Vector3 EyeOffset => positionOffset;
+
+    /// <summary>
+    /// For scripts that turn the head after <see cref="AdjustHeight"/> has placed the camera in
+    /// front of it: the camera goes along, by exactly as much as the eyes moved. Left behind it
+    /// ended up inside the shoulder that swings in under the head. Stops at walls, and is undone
+    /// before the next <see cref="AdjustHeight"/>.
+    /// </summary>
+    /// <param name="headPosition">The head bone, in the world, as AdjustHeight saw it.</param>
+    /// <param name="headRotation">The same.</param>
+    public void Follow(Vector3 headPosition, Quaternion headRotation)
+    {
+        // Only differs from zero where AdjustHeight did not run since; without this it would add up.
+        playerCamera.transform.localPosition -= followed;
+        Vector3 moved = headBone.position + headBone.rotation * positionOffset - (headPosition + headRotation * positionOffset);
+        Vector3 wanted = playerCamera.transform.position + moved;
+        if (TryClipAnchor(wanted, out Vector3 anchor))
+        {
+            Vector3 out_ = wanted - anchor;
+            float distance = out_.magnitude;
+            if (distance > 0.0001f)
+                wanted = anchor + out_ * (ProbeClearDistance(anchor, out_ / distance, distance) / distance);
+        }
+        Transform parent = playerCamera.transform.parent;
+        Vector3 local = parent.InverseTransformPoint(wanted);
+        followed = local - playerCamera.transform.localPosition;
+        playerCamera.transform.localPosition = local;
     }
 
     /// <summary>

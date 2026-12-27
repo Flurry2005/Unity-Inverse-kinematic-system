@@ -61,6 +61,8 @@ public class ArmatureIK : MonoBehaviour
     private Quaternion restLocalRotation;
     private Vector3 restLocalPosition;
     private bool started;
+    // Back from being switched off: a body that lies still must not be seen easing into place.
+    private bool snap;
     private int lastUpdateFrame = -1;
     private bool lastUpdateResult;
     private Collider[] ownColliders = System.Array.Empty<Collider>();
@@ -68,11 +70,24 @@ public class ArmatureIK : MonoBehaviour
 
     public bool IsFourLegged => hindRightFoot != null && hindLeftFoot != null;
 
+    // What the body's height is eased relative to. An animal's own position already follows the
+    // ground: eased as a height in the world, a galloping one trailed 0.3 m behind on a slope,
+    // sunk in uphill and floating downhill. The player's collider is driven by this easing, so
+    // two-legged characters keep easing in world height.
+    private float EaseBaseY => IsFourLegged && armatureParent.parent != null ? armatureParent.parent.position.y : 0f;
+
     /// <summary>
     /// Off while the feet must keep the animation's pose, e.g. a creature lying down: they fade
     /// out of IK, while the armature still settles onto and tilts with the ground.
     /// </summary>
     public bool Active { get; set; } = true;
+
+    /// <summary>
+    /// On once the character has fallen over (dead): the body then settles on the ground under
+    /// itself. Its feet stop telling left from right when they lie above each other, and tilting
+    /// the body by them turned it over.
+    /// </summary>
+    public bool Fallen { get; set; }
 
     /// <summary>How much the feet are in IK, easing toward 1 while Active and 0 while not.</summary>
     public float Weight { get; private set; } = 1f;
@@ -87,7 +102,7 @@ public class ArmatureIK : MonoBehaviour
 
     private void Start()
     {
-        previousArmatureParentYValue = armatureParent.transform.position.y;
+        previousArmatureParentYValue = armatureParent.transform.position.y - EaseBaseY;
         restLocalRotation = armatureParent.localRotation;
         restLocalPosition = armatureParent.localPosition;
         started = true;
@@ -104,8 +119,9 @@ public class ArmatureIK : MonoBehaviour
             return;
         armatureParent.localPosition = restLocalPosition;
         armatureParent.localRotation = restLocalRotation;
-        previousArmatureParentYValue = armatureParent.position.y;
+        previousArmatureParentYValue = armatureParent.position.y - EaseBaseY;
         currentYoffset = 0f;
+        snap = true;
     }
 
     /// <summary>
@@ -152,6 +168,10 @@ public class ArmatureIK : MonoBehaviour
         //Zero offset and recalc later
         currentYoffset = 0;
 
+        if (Fallen)
+            return SettleFallen();
+        snap = false;
+
         // Settles whether Active or not: only the feet leave IK, the body still sits on and
         // tilts with the ground.
         bool fourLegged = IsFourLegged;
@@ -184,13 +204,52 @@ public class ArmatureIK : MonoBehaviour
             targetY = Mathf.Min(frontRight.y, frontLeft.y);
 
         Vector3 NewArmatureParentWorldPos = armatureParent.transform.position;
-        NewArmatureParentWorldPos.y = Mathf.Lerp(previousArmatureParentYValue, targetY, Time.deltaTime * AdjustSpeed);
-        previousArmatureParentYValue = NewArmatureParentWorldPos.y;
+        float baseY = EaseBaseY;
+        NewArmatureParentWorldPos.y = Mathf.Lerp(previousArmatureParentYValue + baseY, targetY, Time.deltaTime * AdjustSpeed);
+        previousArmatureParentYValue = NewArmatureParentWorldPos.y - baseY;
         armatureParent.transform.position = NewArmatureParentWorldPos;
 
         //Calculate correct Y offset
         currentYoffset = targetY - originalArmatureParentYValue;
         return true;
+    }
+
+    // How far from its middle a fallen body feels for the ground, and how far up and down, in metres.
+    private const float FallenReach = 0.7f;
+    private const float FallenRayAbove = 1.5f;
+    private const float FallenRayBelow = 2.5f;
+
+    // Lying: the ground plane from four points around the body instead of from the feet.
+    private bool SettleFallen()
+    {
+        Transform body = armatureParent.parent != null ? armatureParent.parent : armatureParent;
+        Vector3 middle = armatureParent.position;
+        middle.y = body.position.y;
+        Vector3 forward = Vector3.ProjectOnPlane(body.forward, Vector3.up).normalized * FallenReach;
+        Vector3 right = Vector3.Cross(Vector3.up, forward);
+        if (!FallenGround(middle, out Vector3 under)
+            || !FallenGround(middle + forward, out Vector3 front) || !FallenGround(middle - forward, out Vector3 back)
+            || !FallenGround(middle + right, out Vector3 rightSide) || !FallenGround(middle - right, out Vector3 leftSide))
+            return false;
+
+        Vector3 normal = GroundNormal(front + rightSide, front + leftSide, back + rightSide, back + leftSide);
+        // On top of a bump, not inside it.
+        float targetY = Mathf.Max(under.y, (front.y + back.y + rightSide.y + leftSide.y) * 0.25f);
+        Vector3 at = armatureParent.position;
+        float baseY = EaseBaseY;
+        at.y = snap ? targetY : Mathf.Lerp(previousArmatureParentYValue + baseY, targetY, Time.deltaTime * AdjustSpeed);
+        previousArmatureParentYValue = at.y - baseY;
+        armatureParent.position = at;
+        Tilt(alignToGround ? normal : Vector3.up, snap);
+        snap = false;
+        return true;
+    }
+
+    private bool FallenGround(Vector3 at, out Vector3 point)
+    {
+        bool hit = GroundRay(at + Vector3.up * FallenRayAbove, FallenRayAbove + FallenRayBelow, hitLayers & ~ignoreLayers.value, out RaycastHit ground);
+        point = ground.point;
+        return hit;
     }
 
     private bool TryGround(Transform foot, out Vector3 point)
@@ -208,7 +267,7 @@ public class ArmatureIK : MonoBehaviour
 
     private bool Fail(bool fourLegged)
     {
-        previousArmatureParentYValue = originalArmatureParentYValue;
+        previousArmatureParentYValue = originalArmatureParentYValue - EaseBaseY;
         if (fourLegged)
             Tilt(Vector3.up);
         return false;
@@ -232,12 +291,13 @@ public class ArmatureIK : MonoBehaviour
         pointOnPlane.y - (normal.x * (at.x - pointOnPlane.x) + normal.z * (at.z - pointOnPlane.z)) / normal.y;
 
     // Pitch and roll only: the rest rotation turned so its up meets the ground's, never yawed.
-    private void Tilt(Vector3 worldUp)
+    private void Tilt(Vector3 worldUp, bool atOnce = false)
     {
         Transform parent = armatureParent.parent;
         Vector3 localUp = parent != null ? parent.InverseTransformDirection(worldUp) : worldUp;
         Quaternion target = Quaternion.FromToRotation(Vector3.up, localUp) * restLocalRotation;
-        armatureParent.localRotation = Quaternion.Slerp(armatureParent.localRotation, target, Time.deltaTime * tiltSpeed);
+        armatureParent.localRotation = atOnce ? target
+            : Quaternion.Slerp(armatureParent.localRotation, target, Time.deltaTime * tiltSpeed);
     }
 
     public void LerpArmatureRotation(float target)
